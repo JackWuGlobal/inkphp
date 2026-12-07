@@ -31,7 +31,8 @@ tests/app.txt  应用的路由表
 
 ## 路由
 
-- **规范化（一次 301，非 GET/HEAD 用 308）：** `/about.php`→`/about`，`/about/`、`//about`→`/about`，`/index`、`/index.php`→`/`，`/index/5`→`/5`；`..` / `%2e%2e` → 400。查询串原样保留。
+- **规范化（一次 301，非 GET/HEAD 用 308）：** `/about/`、`//about`→`/about`；`..` / `%2e%2e` → 400。查询串原样保留。
+- **永远 404（1.0.1）：** 任何一段以 `.php`/`.php5`/`.phtml`/`.phar` 结尾（`/index.php`、`/about.php`、`/wp-login.php`），或第一段是 `index`（`/index`、`/index/5`）。旧站链接用 `config('redirects')`：`['/search.php' => '/search']`。
 - **解析：** 按 `/` 切段、每段 `rawurldecode` 一次；从最长前缀找文件：`pages/a/b/c.php` → `pages/a/b.php` → `pages/a.php`，**剩下的段是路径参数**；都没有 → `pages/index.php`（全部段都是它的参数）。最多 12 段。
 - 路由名必须 `^[a-z0-9][a-z0-9._-]*$`（小写），不能是 `index`；`_x`、`.x` 永不路由；**子目录里的 `index.php` 不路由**（`/blog` 是 `pages/blog.php`）。
 - 路径参数**不进 `$_GET`**，内容任意（可含大写、中文），必须自己校验。
@@ -75,6 +76,7 @@ layout('site', ['title' => 'Things']);  // 可选；必须在 allow() 之后
 - `params(int $min = 0, ?int $max = null): array` — 声明并取得路径参数（`$max` 默认 = `$min`）。
 - `allow(string ...$methods): void` — 方法不在列表 → 405 + `Allow`；GET 含 HEAD；可再调一次收窄。
 - `as_id(?string $v): ?int` — 规范正整数（`'42'`）→ int；`'01' '0' '-1' 'abc'`、超过 18 位 → 404。
+- `as_int(mixed $v): ?int` · `as_date(mixed $v): ?string`（1.0.1）— 查询参数：null/'' → null；规范整数 / 真实的 `YYYY-MM-DD` → 值；其他（含 `?x[]=` 数组）→ 404。请求里的值交给数据库前先过一遍。
 
 **请求**
 - `is_post(): bool` · `is_htmx(): bool`（`HX-Request: true`）· `wants_json(): bool`（Accept 含 json，或路径是 `/api…`）
@@ -83,10 +85,11 @@ layout('site', ['title' => 'Things']);  // 可选；必须在 allow() 之后
 - `client_ip(): string`（只读 `REMOTE_ADDR`，真实 IP 靠 nginx `real_ip`）· `ip_key(): string`（限流用：IPv6 取 /64）
 
 **响应**
-- `json(mixed $data, int $code = 200): never` — 丢弃输出，`no-store`，结束。
+- `json(mixed $data, int $code = 200, int $cache = 0): never` — 丢弃输出，`no-store`，结束；`$cache > 0`（且 200）= `cache_public($cache)`。
 - `redirect(string $to, int $code = 302): never` — 只接受本站路径（以 `/` 开头），否则记 warn 跳 `/`；`$code` 只能 301/302/303/307/308。跳外站自己 `header('Location: …'); exit;`。
 - `abort(int $code, string $message = ''): never` — 错误响应（JSON 或 `layouts/error.php`）；`$message` 生产环境也显示，不放内部信息；之前设的响应头（除 Set-Cookie）被丢弃。
-- `cache_public(int $seconds): void` — 允许 CDN 缓存；开过 session、有 Set-Cookie、语言来自 cookie/Accept-Language/默认值时自动降级为 `private, no-cache`。
+- `cache_public(int $seconds): void` — 允许 CDN 缓存；开过 session、有 Set-Cookie、语言来自 cookie/Accept-Language/默认值时自动降级为 `private, no-cache`（这是保证：登录用户永远拿不到 public）。
+- `no_store(): void` — `Cache-Control: no-store` · `noindex(bool $follow = true): void` — `X-Robots-Tag: noindex[, nofollow]`（1.0.1）。
 - `store_upload(string $field, array $types = [...], int $maxBytes = 5_000_000): ?string` · `upload_error(): ?string` — 见 AGENTS §6.3。
 
 **视图**
@@ -98,7 +101,9 @@ layout('site', ['title' => 'Things']);  // 可选；必须在 allow() 之后
 
 **数据（PDO）**
 - `db(): PDO` — 懒连接；连不上 → 503，不泄露 DSN。
-- `q(string $sql, array $params = []): PDOStatement` · `one(...): ?array` · `all(...): array` · `val(...): mixed` — 占位符 `?` 或 `:name`（**同一条 SQL 不要混用**）。
+- `q(string $sql, array $params = []): PDOStatement` · `one(...): ?array` · `all(...): array` · `val(...): mixed` — 占位符 `?` 或 `:name`（**同一条 SQL 不要混用**）。PHP 布尔值自动转成 PostgreSQL 的 `'true'/'false'`（其他库 1/0）。PostgreSQL 的 jsonb `?` `?|` `?&` 和占位符冲突：用 `jsonb_exists()` 等函数。
+- `pg_array(?array $values): ?string` · `pg_array_parse(?string $literal): ?array`（1.0.1）— PHP 一维列表 ↔ PostgreSQL 数组：`ANY(?::text[])` 绑定 `pg_array($ids)`。
+- `setting(string $name, mixed $default = null): mixed` · `settings(): array` · `setting_set(string $name, mixed $value): void`（1.0.1）— 表 `ink_settings`（`bin/ink migrate` 建），值存 JSON，每请求读一次，`null` = 删除。
 - `tx(callable $fn): mixed` — 事务，异常回滚并重抛，可嵌套。
 - `validate(array $data, array $rules): array` → `[$clean, $errors]`（规则见下）。
 
@@ -183,4 +188,6 @@ GET  /blog/0       -> http:404                       # 页面自己决定的结�
 - 给已有 POST 页面加路径参数后，记得 `if ($id !== null) allow('GET');`。
 - 用 root 跑 `bin/ink migrate` / 脚本 → `storage/` 里出现 root 文件；用 `sudo -u www-data`。
 - 慢操作前若不再写 session，先 `session_write_close()`（同一用户的请求会排队）。
+- 双引号里变量紧跟中文标点：`"$title（"` 会把 `（` 当成变量名 → 写 `"{$title}（"`；`trim($s, " 。")` 按字节删会削坏 UTF-8 → 用 `mb_trim()`。`bin/ink check` 都会警告。
+- 请求里的值不检查就交给数据库：类型不对（`?year=abc`、`2026-02-30`）会是 400（1.0.1 前是 500）；用 `as_int()` / `as_date()` 先检查。
 - 命令行脚本放 `bin/`：开头 `require __DIR__ . '/../ink/ink.php';`，然后直接用 `config()/q()/tx()/log_info()`；不要用 `params()/layout()/redirect()`/session。

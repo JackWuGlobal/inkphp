@@ -1,5 +1,52 @@
 # 更新日志
 
+## 1.0.1（2026-12-07）
+
+这一版的内容来自用 inkphp 做的 10 个网站在实际开发中遇到的问题。
+
+### 升级
+
+只替换 `ink/` 目录，站点自己的代码不用改：
+
+```bash
+# 在站点根目录，假设 inkphp 仓库在 ../inkphp 且已切到 v1.0.1
+diff -r ../inkphp/ink ink          # 先看本地有没有改过 ink/（不应该改；改过的要先移到 lib/）
+rm -rf ink && cp -R ../inkphp/ink ink
+php bin/ink check                  # 新增的两条 warn 会指出多字节陷阱，照着改
+php bin/ink test                   # 路由表里 .php / index 的 301 行要改成 404
+php bin/ink migrate                # 建 ink_settings 表（不用 setting() 也无害）
+```
+
+**唯一的行为变化**：`.php` 和 `index` 网址从 301 变成 404（见下）。如果站点有旧网址要保留，写进 `config('redirects')`。
+
+### 变化
+
+**路由**
+- 任何一段以 `.php`、`.php5`（任意数字）、`.phtml`、`.phar` 结尾（不分大小写），或第一段是 `index` 的网址，一律 **404**。以前是 301 到去掉 `.php` / `index` 的网址。
+  inkphp 的网址从来不带 `.php`，请求这些网址的只有扫描器（`/index.php`、`/wp-login.php`、`/phpinfo.php`）。301 等于告诉它们"这里跑 PHP"，还要多跑一次 PHP。现在它们和 `/index.asp` 一样拿到 404。
+- 新配置 `config('redirects')`：精确路径 → 本站目标的白名单，给旧站链接用，例如 `['/search.php' => '/search']`。在 404 判断之前生效：GET/HEAD 用 301，其他方法 308；目标没有查询串时，带上原请求的查询串。
+- 新函数 `as_int()`、`as_date()`：查询参数必须是整数 / 真实日期，否则 404。
+- `bin/ink test` 同步了新规则。路由表里 `-> 301 /about` 这类行要改成 `-> 404`。
+
+**数据库**
+- `q()` 等函数绑定 PHP 布尔值时，PostgreSQL 收到 `'true'`/`'false'`，其他数据库收到 1/0。以前 `false` 会变成 `''`，PostgreSQL 报 invalid boolean。
+- 新函数 `pg_array()` / `pg_array_parse()`：PHP 一维列表 ↔ PostgreSQL 数组。
+- 新函数 `setting()` / `settings()` / `setting_set()`：存在 `ink_settings` 表里的站点设置（值为 JSON，每请求读一次）。表由 `bin/ink migrate` 自动创建。
+- 数据库因为**值**本身不合法而拒绝时，返回 400 而不是 500，并记 `warn` 日志，包括 SQLSTATE `22P02`、`22007`、`22008`、`22003`、`22021`（`?year=abc`、`2026-02-30`、非法 UTF-8）。
+- 文档补充：PostgreSQL 的 `?` 占位符和 jsonb `?` `?|` `?&` 运算符冲突；迁移编号是全局顺序；需要超级用户的语句怎么处理。
+
+**响应**
+- 新函数 `no_store()`（`Cache-Control: no-store`）、`noindex()`（`X-Robots-Tag: noindex`）。
+- `json()` 新增第三个参数 `$cache`：大于 0 时允许 CDN 缓存这么多秒，规则同 `cache_public()`。
+- 每个响应都带 `X-Request-Id`，值就是日志里的 `rid`。`deploy/nginx.conf` 里有记到 nginx 访问日志的 `log_format` 示例。
+- 文档写明：`cache_public()` 在有 session 或要发 cookie 时自动降级，是一项保证。
+
+**`bin/ink check`**
+- 新增两条 warn：
+  - 变量名里有多字节字符（`"$title（"`：PHP 会把全角字符当成变量名的一部分，要写 `"{$title}（"`）；
+  - `trim()`/`rtrim()`/`ltrim()` 的字符表里有多字节字符（按字节删会削坏 UTF-8，要用 `mb_trim()`）。
+- `bin/` 里含 `<?php` 的无扩展名脚本也会做语法检查和上面两条检查。
+
 ## 1.0.0-beta.1（2026-10-27）
 
 1.0 是一次重写，**与 0.x 不兼容**。设计规格见 `docs/SPEC.md`，开发契约见 `AGENTS.md`，部署见 `deploy/README.md`。

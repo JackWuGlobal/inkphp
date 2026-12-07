@@ -14,32 +14,37 @@ GET     /?lang=en                          -> 200 pages/index.php []
 GET     /hello                             -> 200 pages/index.php ["hello"]   # the fallback page takes the segments
 GET     /0                                 -> 200 pages/index.php ["0"]       # '0' is a real param (0.x dropped it)
 GET     /hello/world                       -> 404                             # index.php accepts at most 1 param
-GET     /index                             -> 301 /
-GET     /index.php                         -> 301 /
-GET     /index/                            -> 301 /
-GET     /index.php?a=1&b=2                 -> 301 /?a=1&b=2
-GET     /index/5                           -> 301 /5
-GET     /index/index                       -> 301 /                           # applied until stable: one hop
-GET     /index/index.php                   -> 301 /
-POST    /index                             -> 308 /                           # 308 keeps the method and body
-GET     /foo/index                         -> 404                             # 'index' is only dropped first
+GET     /index                             -> 404                             # a first 'index' segment is never a URL (1.0.1)
+GET     /index.php                         -> 404                             # scanners get a 404, not a 301 to /
+GET     /index/                            -> 404
+GET     /index.php?a=1&b=2                 -> 404
+GET     /index/5                           -> 404
+GET     /index/index                       -> 404
+GET     /index/index.php                   -> 404
+POST    /index                             -> 404
+GET     /foo/index                         -> 404                             # index.php accepts at most 1 param
 
-# --- .php is stripped from the LAST segment only, in one hop ----------------------------------------
+# --- any segment ending in .php (.php5 .phtml .phar, any case) is 404, never a redirect (1.0.1) ------
 GET     /about                             -> 200 pages/about.php []
 HEAD    /about                             -> 200 pages/about.php []
-GET     /about.php                         -> 301 /about
-GET     /about.php?x=1&y=%2F               -> 301 /about?x=1&y=%2F            # the raw query is kept as-is
-GET     /about.php?q=中文                  -> 301 /about?q=%E4%B8%AD%E6%96%87  # non-ASCII is encoded in Location
-GET     /about.php.php                     -> 301 /about
-GET     /about.php/                        -> 301 /about
-HEAD    /about.php                         -> 301 /about
-POST    /about.php                         -> 308 /about
+GET     /about.php                         -> 404                             # same answer as /about.asp
+GET     /about.php?x=1&y=%2F               -> 404
+GET     /about.php?q=中文                  -> 404
+GET     /about.php.php                     -> 404
+GET     /about.php/                        -> 404
+HEAD    /about.php                         -> 404
+POST    /about.php                         -> 404                             # before the method check
 PUT     /about/                            -> 308 /about
-GET     /zh/popular.php                    -> 301 /zh/popular
-GET     /zh/popular.php/2                  -> 404                             # zh.php gets ["popular.php","2"]
-GET     /about.php/5                       -> 404                             # index.php gets 2 params
-GET     /about%2Ephp                       -> 301 /about                      # %2E is '.', decoded first (§4.1)
-GET     /about.PHP                         -> 200 pages/index.php ["about.PHP"]  # only lower-case .php is stripped
+GET     /zh/popular.php                    -> 404
+GET     /zh/popular.php/2                  -> 404                             # in any segment, not only the last
+GET     /about.php/5                       -> 404
+GET     /about%2Ephp                       -> 404                             # %2E is '.', decoded first (§4.1)
+GET     /about.PHP                         -> 404                             # any case
+GET     /phpinfo.php                       -> 404
+GET     /wp-login.php                      -> 404
+GET     /index.php5                        -> 404
+GET     /x.phtml                           -> 404
+GET     /about.asp                         -> 200 pages/index.php ["about.asp"]  # an ordinary param (index.php decides)
 GET     /about/x                           -> 404                             # params() accepts none
 
 # --- slashes, dots, and Location safety ------------------------------------------------------------
@@ -50,7 +55,8 @@ GET     /./about                           -> 301 /about
 GET     /about/.                           -> 301 /about
 GET     //evil.com                         -> 301 /evil.com                   # never protocol-relative
 GET     //evil.com/                        -> 301 /evil.com
-GET     /index//evil.example               -> 301 /evil.example
+GET     /index//evil.example               -> 404                             # 'index' first: 404 before any redirect
+GET     /x//evil.example                   -> 301 /x/evil.example
 GET     /\evil.com                         -> 404                             # '\' never reaches a page
 GET     /\evil.com/                        -> 301 /%5Cevil.com                # '\' is encoded in Location
 GET     //\evil.com                        -> 301 /%5Cevil.com
@@ -64,8 +70,8 @@ GET     /.well-known/../x                  -> 400
 GET     /%61bout                           -> 301 /about                      # no second URL for a page
 GET     /abou%74                           -> 301 /about
 GET     /%61dmin                           -> 301 /admin
-GET     /%69ndex/5                         -> 301 /5                          # then the other rules, same hop
-GET     /about%2ephp                       -> 301 /about
+GET     /%69ndex/5                         -> 404                             # decoded first, then 'index' → 404
+GET     /about%2ephp                       -> 404
 GET     /search/%7e                        -> 301 /search/~
 GET     /search/~                          -> 200 pages/search.php ["~"]
 GET     /search/%41b%5fC%2D1               -> 301 /search/Ab_C-1
@@ -86,7 +92,7 @@ GET     /search/0                          -> 200 pages/search.php ["0"]
 GET     /search/example.com                -> 200 pages/search.php ["example.com"]  # dots in params are fine
 GET     /search/goat.zip                   -> 200 pages/search.php ["goat.zip"]
 GET     /search/Ab_C-1                     -> 200 pages/search.php ["Ab_C-1"]       # params keep their case
-GET     /search/x.php                      -> 301 /search/x
+GET     /search/x.php                      -> 404                             # a param ending in .php too
 GET     /search/a%2Fb                      -> 404                             # an encoded '/' never splits
 GET     /search/a%2fb                      -> 301 /search/a%2Fb               # other escapes are upper-cased
 GET     /search/a%5Cb                      -> 404
@@ -124,7 +130,7 @@ GET     /ZH/popular/2                      -> 404                             # 
 GET     /shop/cart                         -> 200 pages/shop/cart.php []
 GET     /shop/cart/x                       -> 404                             # deepest file wins, then rejects
 GET     /shop/x/y                          -> 200 pages/shop.php ["x","y"]
-GET     /shop/cart.php                     -> 301 /shop/cart
+GET     /shop/cart.php                     -> 404
 GET     /blog/hello                        -> 200 pages/blog.php ["hello"]
 
 # --- private and invalid names are never routed, at any depth ----------------------------------------
@@ -136,19 +142,19 @@ GET     /.env                              -> 200 pages/index.php [".env"]
 GET     /.git/config                       -> 404
 GET     /Upper                             -> 200 pages/index.php ["Upper"]   # Upper.php is never routed
 GET     /ABOUT                             -> 200 pages/index.php ["ABOUT"]
-GET     /About.php                         -> 301 /About
+GET     /About.php                         -> 404
 GET     /pages/about                       -> 404
 GET     /ink/boot                          -> 404
 
 # --- dynamic twins of static-looking files, and .well-known -------------------------------------------
 GET     /robots.txt                        -> 200 pages/robots.txt.php []
-GET     /robots.txt.php                    -> 301 /robots.txt
+GET     /robots.txt.php                    -> 404                             # the page file name is not a URL
 GET     /robots.txt/                       -> 301 /robots.txt
 GET     /robots                            -> 200 pages/index.php ["robots"]
 GET     /sitemap.xml                       -> 200 pages/sitemap.xml.php []
 GET     /my-page_v2                        -> 200 pages/my-page_v2.php []
 GET     /.well-known/security.txt          -> 200 pages/.well-known/security.txt.php []
-GET     /.well-known/security.txt.php      -> 301 /.well-known/security.txt
+GET     /.well-known/security.txt.php      -> 404
 GET     /.well-known/acme-challenge/tok-EN_1 -> 200 pages/.well-known/acme-challenge.php ["tok-EN_1"]
 GET     /.well-known/acme-challenge        -> 404
 
@@ -192,4 +198,4 @@ PUT     /members                           -> 405
 GET     /members/x                         -> 404
 GET     /api/me                            -> 401                             # under /api: JSON, not a redirect
 POST    /api/me                            -> 405
-GET     /api/me.php                        -> 301 /api/me
+GET     /api/me.php                        -> 404

@@ -11,14 +11,14 @@
 GET     /                        -> 200 pages/index.php []
 HEAD    /                        -> 200 pages/index.php []
 GET     /?lang=en                -> 200 pages/index.php []
-GET     /index.php               -> 301 /
+GET     /index.php               -> 404                   # .php URLs are 404 (1.0.1), like /index.asp
 GET     /anything                -> 404
 GET     /.env                    -> 404
 POST    /                        -> 405
 
 # --- about: a plain GET page ------------------------------------------------------------------------
 GET     /about                   -> 200 pages/about.php []
-GET     /about.php               -> 301 /about
+GET     /about.php               -> 404
 GET     /about/                  -> 301 /about
 GET     /about/x                 -> 404
 POST    /about                   -> 405
@@ -60,4 +60,4 @@ GET     /api/nope                -> 404
 
 # --- robots.txt is a page (pages/robots.txt.php) ----------------------------------------------------
 GET     /robots.txt              -> 200 pages/robots.txt.php []
-GET     /robots.txt.php          -> 301 /robots.txt
+GET     /robots.txt.php          -> 404

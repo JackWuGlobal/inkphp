@@ -100,13 +100,18 @@ Work on the raw path of REQUEST_URI (before decoding), query string kept as-is.
   decoded (`/%61bout` → `/about`, `%2E` → `.` so `/x/%2e%2e` is a `..` segment → 400), every other `%XX` gets
   upper-case hex digits (`%e4` → `%E4`, `%2f` → `%2F`). So every page has exactly one URL.
 - collapse repeated `/`, drop a trailing `/` (except the root `/`)
-- drop a trailing `.php` from the LAST segment (`/about.php` → `/about`, `/robots.txt.php` → `/robots.txt`)
-- a first segment `index` is removed (`/index` → `/`, `/index/5` → `/5`)
 - segments `.` are removed; any `..` segment → 400
-The rules are applied until the result is stable (`/x.php.php` → `/x`, `/index/index` → `/`), so there is never a
-second hop. If the result differs from the raw path → redirect. The Location never contains a scheme/host and must
+If the result differs from the raw path → redirect (one hop). The Location never contains a scheme/host and must
 start with exactly one `/` (guard against `//evil.com`, `/\evil.com`): `\`, spaces, control and non-ASCII bytes in it
 are percent-encoded.
+
+**Never a page URL → 404 (1.0.1).** After the canonical form is computed and BEFORE any redirect (`ink_blocked()`):
+a path with a segment ending in `.php`, `.php5` (any digit), `.phtml` or `.phar` (any case), or whose first segment is
+`index`, is answered 404 — `/index.php`, `/about.php`, `/wp-login.php`, `/index`, `/index/5` all get the same 404 as
+`/index.asp`. (Until 1.0.0 these were 301-redirected to `/`, `/about` …: only scanners ever used them.) Links from an
+old site: `config('redirects')` maps an exact canonical path to a local target, answered 301 (GET/HEAD) / 308 before
+this check — `'redirects' => ['/search.php' => '/search']`; the request's query string is appended unless the target
+has its own. A target that is not a local path → LogicException.
 
 ### 4.2 Resolution (right-to-left, deepest wins)
 - Split the canonical path into segments; decode each segment ONCE with rawurldecode.
@@ -153,9 +158,12 @@ are percent-encoded.
   A page whose params are optional (min < max) and that allows any method besides GET/HEAD/OPTIONS must call allow()
   at least twice, otherwise `bin/ink check` errors (POST meant for /x would also run for /x/5).
 
-### 4.5 as_id(?string $v): ?int
+### 4.5 as_id(?string $v): ?int, as_int(), as_date()
 - Converts a path param to a record id: null → null; a canonical positive integer (`^[1-9][0-9]{0,17}$`) → int;
   anything else ('01', '0', '-1', '1e3', 'abc', 19+ digits) → abort(404). One record has exactly one URL.
+- `as_int(mixed $v): ?int` (1.0.1) — for query values: null/'' → null; a canonical integer (`0` or `-?[1-9][0-9]{0,17}`)
+  → int; anything else (leading zeros, '+', spaces, an array from `?x[]=`) → abort(404).
+  `as_date(mixed $v): ?string` — null/'' → null; `YYYY-MM-DD` that is a real date (checkdate) → the string; else 404.
 - abort(405) from page code cannot carry an `Allow:` header (error responses drop page headers, §9): when a method
   is valid only on some URLs of a page, answer the others with abort(404).
 
@@ -192,8 +200,9 @@ are percent-encoded.
   application/json or `*+json` (invalid JSON, or JSON that is not an object/array → abort(400); empty body → []).
   With $key returns that field. Values are returned raw (not trimmed);
   validate() is where trimming happens (it trims strings before applying rules and stores trimmed values in $clean).
-- `json(mixed $data, int $code = 200): never` — Content-Type application/json; JSON_UNESCAPED_UNICODE|
-  JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE|JSON_THROW_ON_ERROR, pretty only in dev; Cache-Control no-store.
+- `json(mixed $data, int $code = 200, int $cache = 0): never` — Content-Type application/json; JSON_UNESCAPED_UNICODE|
+  JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE|JSON_THROW_ON_ERROR, pretty only in dev; Cache-Control no-store,
+  or cache_public($cache) when $cache > 0 and $code is 200 (same downgrade rules).
 - `redirect(string $to, int $code = 302): never` — only local paths (`/` + not `//` or `/\`, no control chars);
   otherwise logs and redirects to `/`. $code must be 301, 302, 303, 307 or 308 (else LogicException). For external
   URLs pages call header() themselves (deliberately explicit).
@@ -214,6 +223,8 @@ are percent-encoded.
   Accept-Language or the default (§5), downgrade to `private, no-cache` and log a warning. (Not Vary: Cloudflare
   ignores it.) The page must not put other request-dependent data in such a response either: url() uses the Host
   header unless config('base_url') is set.
+- `no_store(): void` — `Cache-Control: no-store` (outbound redirects, one-time links, personal data).
+- `noindex(bool $follow = true): void` — `X-Robots-Tag: noindex` (`noindex, nofollow` when $follow is false).
 - `store_upload(string $field, array $types = ['jpg','jpeg','png','gif','webp','pdf'], int $maxBytes = 5_000_000): ?string`
   — validates is_uploaded_file, size, finfo MIME ↔ extension map; saves to public/uploads/<random32hex>.<ext>,
   returns the public URL path, or null (sets a reason retrievable via `upload_error(): ?string`, a short message in
@@ -227,7 +238,18 @@ are percent-encoded.
 - `db(): PDO` — lazy, cached; ERRMODE_EXCEPTION, FETCH_ASSOC, EMULATE_PREPARES false (except sqlite), timeout 3s.
   Connection failure → 503 (logged), never leaks DSN/password.
 - `q(string $sql, array $params = []): PDOStatement` · `one(): ?array` · `all(): array` · `val(): mixed`
-  (first column of first row, null if none) — all take ($sql, $params).
+  (first column of first row, null if none) — all take ($sql, $params). A PHP bool in $params is sent as
+  `'true'`/`'false'` to PostgreSQL and as 1/0 to other drivers (PDO alone would send false as `''`). PostgreSQL: the `?`
+  placeholder makes the jsonb operators `?`, `?|`, `?&` unusable — use `jsonb_exists()`, `jsonb_exists_any()`,
+  `jsonb_exists_all()` or `col->>'k' IS NOT NULL`.
+- `pg_array(?array $values): ?string` — a flat PHP list → PostgreSQL array literal (`['a', null]` → `{"a",NULL}`,
+  every value quoted, bool → t/f), bound as a string: `ANY(?::text[])`. `pg_array_parse(?string $literal): ?array` —
+  a one-dimensional array as PDO returns it → list of strings/null (optional `[l:u]=` bounds); a nested or malformed
+  literal → UnexpectedValueException.
+- `setting(string $name, mixed $default = null): mixed` · `settings(bool $reload = false): array` ·
+  `setting_set(string $name, mixed $value): void` — site settings in the table `ink_settings` (name VARCHAR(190) PK,
+  value TEXT = JSON, updated_at), created by `bin/ink migrate`. Read once per request (all rows); setting_set() upserts
+  (null deletes) and reloads. Before the table exists every setting is its default (logged once as a warning).
 - `tx(callable $fn): mixed` — calls `$fn(db())` between begin/commit, rollback + rethrow on exception. A tx() inside
   a tx() joins the outer transaction.
 - `validate(array $data, array $rules): array` → `[$clean, $errors]`.
@@ -278,6 +300,9 @@ are percent-encoded.
 
 - Error handler: respects `@` (error_reporting() check). dev/test: every warning/notice → ErrorException (deprecations
   only logged). prod: log and continue.
+- A PDOException whose SQLSTATE says the database refused a VALUE (22P02 invalid text representation, 22007/22008
+  bad date/time, 22003 out of range, 22021 invalid byte sequence) came from request input a page passed on unchecked:
+  answered 400 and logged as `warn` with the page line (1.0.1). Pages check such input first with as_int()/as_date().
 - Exceptions/fatal errors → ink_fail(): log with request id, discard all output buffers, respond 500 (503 only when a
   service is unavailable: InkUnavailable, or a transient PDOException — SQLSTATE class 08, 40001, 40P01, 55P03, 57P01,
   57P03; MySQL driver codes 1205/1213/2002/2006/2013; SQLite driver codes 5/6 BUSY/LOCKED. SQL errors and constraint
@@ -299,7 +324,9 @@ are percent-encoded.
 ## 10. Security headers (always, kernel)
 
 X-Content-Type-Options: nosniff · Referrer-Policy: strict-origin-when-cross-origin · X-Frame-Options: SAMEORIGIN ·
-Cache-Control: private, no-cache (unless cache_public / json no-store). No X-Powered-By.
+Cache-Control: private, no-cache (unless cache_public / json no-store) · X-Request-Id: the request id (`rid` of the
+log lines, §9; sent after config.php is read; 1.0.1) — log `$sent_http_x_request_id` in nginx to match a 5xx in the
+access log to its log line. No X-Powered-By.
 HSTS and Content-Security-Policy are deployment choices (deploy/nginx.conf has a commented HSTS line; deploy/README.md
 recommends a CSP), not kernel defaults. The example layout prints the version and render time only in dev.
 
@@ -321,9 +348,13 @@ when run as root.
   `login`/`csrf` when the page calls require_login()/csrf_check() anywhere (e.g. inside `if (is_post())`),
   `layout:<name>` for a literal name. This is reading declarations, not guessing behaviour.
 - `check` → exit 1 on errors:
-  - `php -n -l` every PHP file (not in .git/, storage/, vendor/, node_modules/) and bin/ink;
-  - page file names: every segment is a route name (§4.2); index.php only directly in pages/; a name ending in .php
-    can never be reached (the canonical redirect strips it); non-.php files in pages/ (warning); `_name`/`.name`
+  - `php -n -l` every PHP file (not in .git/, storage/, vendor/, node_modules/) and every bin/ script without an
+    extension that contains `<?php` (bin/ink included);
+  - multibyte traps in those files (warnings, 1.0.1): a variable token containing bytes ≥ 0x80 (`"$title（"`: PHP
+    takes the full-width character as part of the name, write `"{$title}（"`); trim()/rtrim()/ltrim() whose literal
+    character list contains multibyte characters (it strips bytes and cuts UTF-8: use mb_trim(), PHP 8.4+);
+  - page file names: every segment is a route name (§4.2); index.php only directly in pages/; a page whose URL would
+    have a segment ending in .php is never reachable (§4.1: 404); non-.php files in pages/ (warning); `_name`/`.name`
     files are private and skipped;
   - the first statement of every page is params() (in one of the forms above), with literal 0 ≤ min ≤ max ≤ 12;
     allow(), when called, is the second statement; pages that use input()/is_post()/store_upload()/$_POST/$_FILES/
@@ -362,6 +393,10 @@ when run as root.
   file and its ink_migrations row in one transaction; a failing file is rolled back and stops the run (exit 1).
   Files hold plain SQL statements without BEGIN/COMMIT. MySQL commits DDL implicitly, so there a failed file can be
   partly applied. A connection failure prints where the reason was logged (never the DSN or password).
+  It also creates the kernel table ink_settings (§7) if missing (1.0.1). The NNN prefix is one global sequence for
+  the whole app (it orders files, it has nothing to do with table names). A statement that needs a superuser
+  (`CREATE EXTENSION vector`) cannot run as the site's own database user: a superuser runs it once by hand
+  (`CREATE EXTENSION IF NOT EXISTS …`), and the migration keeps the IF NOT EXISTS form so it becomes a no-op.
 
 ## 12. Deployment files
 

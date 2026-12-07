@@ -219,7 +219,7 @@ function ink_cli_routable(string $rel): bool|string
         if ($seg === 'index') return 'never routable: only pages/index.php is an index (/x is served by pages/x.php)';
         if (!ink_name($seg)) return "never routable: '$seg' is not a route name (lowercase a-z 0-9 . _ -)";
     }
-    return str_ends_with(substr($last, 0, -4), '.php') ? 'never routable: the canonical redirect strips .php from the URL' : true;
+    return ink_blocked('/' . implode('/', [...$segs, substr($last, 0, -4)])) ? 'never routable: a URL segment ending in .php (.phtml, .phar) is always 404' : true;
 }
 
 function ink_cli_dir(string $dir): string
@@ -283,12 +283,15 @@ function ink_cli_check(): int
     $issues = [];
     $linted = 0;
     foreach (ink_cli_files($root, ['.git', 'storage', 'node_modules', 'vendor']) as $rel) {
-        if (!str_ends_with($rel, '.php') && $rel !== 'bin/ink') continue;
+        $script = str_starts_with($rel, 'bin/') && !str_contains(basename($rel), '.') // bin/ scripts written in PHP
+            && str_contains((string) file_get_contents("$root/$rel", false, null, 0, 256), '<?php');
+        if (!str_ends_with($rel, '.php') && !$script) continue;
         $linted++;
         $out = [];
         exec(escapeshellarg(PHP_BINARY) . ' -n -l ' . escapeshellarg("$root/$rel") . ' 2>&1', $out, $code); // -n: no ini, fast
         $msg = preg_grep('/error:/i', $out) ?: $out;
         if ($code !== 0) $issues[] = ['error', $rel, str_replace(" in $root/$rel", '', trim((string) reset($msg)))];
+        else array_push($issues, ...ink_cli_mb_lint($root, $rel));
     }
     if (is_dir("$root/partials")) {
         $issues[] = ['error', 'partials/', 'shared fragments were removed in 1.0: move the HTML into each page that uses it (in-page closure, see AGENTS.md 页面内片段), then delete partials/'];
@@ -330,6 +333,46 @@ function ink_cli_check(): int
     $errors = count(array_filter($issues, fn (array $i): bool => $i[0] === 'error'));
     echo "check: $linted PHP files, $errors error(s), " . (count($issues) - $errors) . " warning(s)\n";
     return $errors ? 1 : 0;
+}
+
+/**
+ * Two multibyte traps that php -l cannot see (1.0.1):
+ * - "$title（" — PHP variable names may contain any byte >= 0x80, so the full-width character becomes part of the
+ *   name: $title（ is undefined at run time. Write "{$title}（".
+ * - trim($s, " 。") and rtrim/ltrim — the character list is a list of BYTES, so a multibyte character in it cuts other
+ *   characters that share a byte (a title ending in 言 loses its last byte): invalid UTF-8. Use mb_trim() (PHP 8.4+).
+ */
+function ink_cli_mb_lint(string $root, string $rel): array
+{
+    $issues = [];
+    $t = array_values(array_filter(token_get_all((string) file_get_contents("$root/$rel")),
+        fn (mixed $tok): bool => !is_array($tok) || !in_array($tok[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)));
+    foreach ($t as $i => $tok) {
+        if (!is_array($tok)) continue;
+        [$type, $text, $line] = $tok;
+        if ($type === T_VARIABLE && preg_match('/[\x80-\xff]/', $text)) {
+            $name = (string) preg_replace('/[\x80-\xff].*$/s', '', $text);
+            $issues[] = ['warn', "$rel:$line", "variable $text: PHP reads the multibyte character as part of the name, so it is undefined; write {"
+                . $name . '}' . substr($text, strlen($name)) . ' inside double quotes'];
+        } elseif ($type === T_STRING && in_array(strtolower($text), ['trim', 'rtrim', 'ltrim'], true) && ($t[$i + 1] ?? null) === '('
+            && !in_array(is_array($t[$i - 1] ?? null) ? $t[$i - 1][1] : ($t[$i - 1] ?? ''), ['->', '?->', '::', 'function'], true)) {
+            $depth = 0;
+            for ($j = $i + 1; $j < count($t); $j++) { // find the second argument at the call's own depth
+                $x = is_array($t[$j]) ? $t[$j][1] : $t[$j];
+                if (in_array($x, ['(', '[', '{'], true)) $depth++;
+                elseif (in_array($x, [')', ']', '}'], true) && --$depth === 0) break;
+                elseif ($x === ',' && $depth === 1) {
+                    $arg = $t[$j + 1] ?? null;
+                    if (is_array($arg) && in_array($arg[0], [T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE], true)
+                        && preg_match('/[\x80-\xff]/', $arg[1])) {
+                        $issues[] = ['warn', "$rel:$line", "$text() with multibyte characters in its character list cuts UTF-8 apart (it strips bytes): use mb_$text()"];
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return $issues;
 }
 
 /**
@@ -413,6 +456,7 @@ function ink_cli_expect(string $pages, string $method, string $raw): array
     $path = $q === false ? $raw : substr($raw, 0, $q);
     $canon = ink_canonical($path);
     if ($canon === null) return [400, null];
+    if (ink_blocked($canon)) return [404, null]; // config('redirects') is not read here: write such lines "-> http:301"
     if ($canon !== $path) { // the Location exactly as ink_route() builds it
         return [in_array($method, ['GET', 'HEAD'], true) ? 301 : 308, ink_location($canon, $q === false ? '' : substr($raw, $q))];
     }
@@ -551,6 +595,7 @@ function ink_cli_migrate(): int
         return 1;
     }
     $db->exec('CREATE TABLE IF NOT EXISTS ink_migrations (name VARCHAR(190) PRIMARY KEY, applied_at VARCHAR(20) NOT NULL)');
+    $db->exec('CREATE TABLE IF NOT EXISTS ink_settings (name VARCHAR(190) PRIMARY KEY, value TEXT NOT NULL, updated_at VARCHAR(20) NOT NULL)'); // setting()
     $done = array_map('strval', $db->query('SELECT name FROM ink_migrations')->fetchAll(PDO::FETCH_COLUMN));
     $files = glob(INK_ROOT . '/migrations/*.sql') ?: [];
     sort($files, SORT_STRING);

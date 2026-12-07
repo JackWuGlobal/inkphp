@@ -35,14 +35,18 @@ function input(?string $key = null, mixed $default = null): mixed
     return $key === null ? $data : ($data[$key] ?? $default);
 }
 
-/** Send JSON and stop. Page output so far is discarded; no layout. */
-function json(mixed $data, int $code = 200): never
+/**
+ * Send JSON and stop. Page output so far is discarded; no layout. Not cached (no-store), unless $cache > 0: then it is
+ * cache_public($cache) — CDNs keep it $cache seconds; still downgraded to private when there is a session or a cookie.
+ */
+function json(mixed $data, int $code = 200, int $cache = 0): never
 {
     $body = json_encode($data, INK_JSON | JSON_THROW_ON_ERROR | (ink_env() === 'dev' ? JSON_PRETTY_PRINT : 0));
     ink_discard();
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
-    header('Cache-Control: no-store');
+    if ($cache > 0 && $code === 200) cache_public($cache);
+    else header('Cache-Control: no-store');
     ink_set('response', 'json');
     echo $body;
     exit;
@@ -120,11 +124,27 @@ function ip_key(): string
     return inet_ntop(substr($bin, 0, 8) . str_repeat("\0", 8)) . '/64';
 }
 
-/** Let browsers (≤60s) and CDNs ($seconds) cache this response. Downgraded at finish (see ink_finish()). */
+/**
+ * Let browsers (≤60s) and CDNs ($seconds) cache this response. Automatically downgraded to private, no-cache at the end
+ * of the request when a session is active or a cookie is being set (or the language came from a cookie/header), so a
+ * logged-in page can never land in a shared cache. See ink_finish().
+ */
 function cache_public(int $seconds): void
 {
     $seconds = max(0, $seconds);
     header('Cache-Control: public, max-age=' . min(60, $seconds) . ', s-maxage=' . $seconds);
+}
+
+/** Nobody may store this response: browsers, proxies, CDNs (one-time links, outbound redirects, personal data). */
+function no_store(): void
+{
+    header('Cache-Control: no-store');
+}
+
+/** Search engines must not index this response (X-Robots-Tag: noindex); $follow = false also tells them not to follow links. */
+function noindex(bool $follow = true): void
+{
+    header('X-Robots-Tag: noindex' . ($follow ? '' : ', nofollow'));
 }
 
 /**

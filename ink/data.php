@@ -24,12 +24,113 @@ function db(): PDO
     return $pdo;
 }
 
-/** Prepared statement, executed with $params (? or :name placeholders). */
+/**
+ * Prepared statement, executed with $params (? or :name placeholders). A PHP bool is sent as 'true'/'false' to
+ * PostgreSQL and as 1/0 elsewhere (PDO would send false as '', which PostgreSQL rejects as a boolean).
+ * PostgreSQL: the ? placeholder clashes with the jsonb operators ?, ?| and ?& — write jsonb_exists(col, 'k'),
+ * jsonb_exists_any(col, ?) / jsonb_exists_all(col, ?) or col->>'k' IS NOT NULL instead.
+ */
 function q(string $sql, array $params = []): PDOStatement
 {
-    $st = db()->prepare($sql);
+    $db = db();
+    foreach ($params as $k => $v) {
+        if (is_bool($v)) $params[$k] = $db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql' ? ($v ? 'true' : 'false') : (int) $v;
+    }
+    $st = $db->prepare($sql);
     $st->execute($params);
     return $st;
+}
+
+/**
+ * PostgreSQL array literal for a one-dimensional PHP list: pg_array(['a', 'b"c', null]) → {"a","b\"c",NULL}.
+ * Bind it like any string: q('SELECT … WHERE tag = ANY(?::text[])', [pg_array($tags)]). null → null.
+ * Values are sent as text (bool → t/f); nested arrays are a bug.
+ */
+function pg_array(?array $values): ?string
+{
+    if ($values === null) return null;
+    $out = [];
+    foreach ($values as $v) {
+        if (is_array($v) || is_object($v)) throw new LogicException('pg_array(): only flat lists of scalars');
+        $out[] = $v === null ? 'NULL' : '"' . addcslashes(is_bool($v) ? ($v ? 't' : 'f') : (string) $v, '"\\') . '"';
+    }
+    return '{' . implode(',', $out) . '}';
+}
+
+/**
+ * A one-dimensional PostgreSQL array as PDO returns it ('{a,"b c",NULL}') → ['a', 'b c', null]. Elements are strings
+ * (cast them yourself); null stays null. A multi-dimensional array or anything that is not an array literal throws.
+ */
+function pg_array_parse(?string $literal): ?array
+{
+    if ($literal === null) return null;
+    $s = preg_replace('/^\[[^\]]*\]=/', '', $literal); // optional bounds: [0:1]={a,b}
+    if (strlen($s) < 2 || $s[0] !== '{' || $s[-1] !== '}') throw new UnexpectedValueException('pg_array_parse(): not an array literal');
+    $out = [];
+    $n = strlen($s) - 1;
+    for ($i = 1; $i < $n;) {
+        if ($s[$i] === '{') throw new UnexpectedValueException('pg_array_parse(): only one-dimensional arrays');
+        if ($s[$i] === '"') {
+            $v = '';
+            for ($i++; $i < $n && $s[$i] !== '"'; $i++) $v .= $s[$i] === '\\' ? $s[++$i] : $s[$i];
+            $i++; // closing quote
+        } else {
+            $end = strpos($s, ',', $i);
+            $end = $end === false || $end > $n ? $n : $end;
+            $raw = trim(substr($s, $i, $end - $i));
+            $v = strcasecmp($raw, 'NULL') === 0 ? null : $raw;
+            $i = $end;
+        }
+        $out[] = $v;
+        if ($i < $n && $s[$i] !== ',') throw new UnexpectedValueException('pg_array_parse(): bad array literal');
+        $i++;
+    }
+    return $out;
+}
+
+/**
+ * Site settings kept in the database (table ink_settings, created by bin/ink migrate): setting('icp', '') reads one,
+ * settings() all of them. Values are stored as JSON, so arrays, ints and bools come back as they went in. Read once
+ * per request; before the table exists every setting is its default.
+ */
+function setting(string $name, mixed $default = null): mixed
+{
+    $all = settings();
+    return array_key_exists($name, $all) ? $all[$name] : $default;
+}
+
+function settings(bool $reload = false): array
+{
+    static $cache = null;
+    if ($cache !== null && !$reload) return $cache;
+    try {
+        $rows = q('SELECT name, value FROM ink_settings')->fetchAll(PDO::FETCH_KEY_PAIR);
+    } catch (PDOException $e) {
+        $state = (string) ($e->errorInfo[0] ?? '');
+        if (!in_array($state, ['42P01', '42S02'], true) && !str_contains($e->getMessage(), 'no such table')) throw $e;
+        ink_log('warn', 'settings(): table ink_settings does not exist yet: run bin/ink migrate');
+        return $cache = [];
+    }
+    $cache = [];
+    foreach ($rows as $name => $json) $cache[(string) $name] = json_decode((string) $json, true);
+    return $cache;
+}
+
+/** Save one setting (any JSON-encodable value); null deletes it. */
+function setting_set(string $name, mixed $value): void
+{
+    if ($name === '' || strlen($name) > 190) throw new LogicException('setting_set(): name must be 1-190 bytes');
+    if ($value === null) {
+        q('DELETE FROM ink_settings WHERE name = ?', [$name]);
+    } else {
+        $json = json_encode($value, INK_JSON | JSON_THROW_ON_ERROR);
+        $now = gmdate('Y-m-d\TH:i:s\Z');
+        $upsert = db()->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql'
+            ? 'ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)'
+            : 'ON CONFLICT (name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at';
+        q("INSERT INTO ink_settings (name, value, updated_at) VALUES (?, ?, ?) $upsert", [$name, $json, $now]);
+    }
+    settings(true);
 }
 
 /** First row or null. */

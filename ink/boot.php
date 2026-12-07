@@ -3,7 +3,7 @@
 // See docs/SPEC.md §3, §9, §10. Loaded last by ink.php, so every helper already exists.
 declare(strict_types=1);
 
-define('INK_VERSION', '1.0.0-beta.1');
+define('INK_VERSION', '1.0.1');
 define('INK_ROOT', realpath(__DIR__ . '/..') ?: dirname(__DIR__));
 define('INK_START', hrtime(true));
 const INK_JSON = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE;
@@ -101,12 +101,15 @@ function ink_on_shutdown(): void
     }
 }
 
-/** Uncaught exception or fatal error: log it, throw away all output, answer 500 (503 when a service is unavailable). */
+/**
+ * Uncaught exception or fatal error: log it, throw away all output, answer 500 (503 when a service is unavailable,
+ * 400 when the database rejected a value from the request, see ink_bad_input()).
+ */
 function ink_fail(Throwable $e): never
 {
     static $failing = false;
-    $code = ink_unavailable($e) ? 503 : 500;
-    if (!$failing) log_error($e->getMessage(), ['ex' => $e::class, 'at' => ink_where($e)]);
+    $code = ink_unavailable($e) ? 503 : (ink_bad_input($e) ? 400 : 500);
+    if (!$failing) ink_log($code === 400 ? 'warn' : 'error', $e->getMessage(), ['ex' => $e::class, 'at' => ink_where($e), 'status' => $code]);
     if (PHP_SAPI === 'cli') {
         fwrite(STDERR, $e::class . ': ' . $e->getMessage() . ' at ' . ink_where($e) . "\n"
             . (ink_env() === 'dev' ? $e->getTraceAsString() . "\n" : ''));
@@ -137,6 +140,18 @@ function ink_unavailable(Throwable $e): bool
     return str_starts_with($state, '08') || in_array($state, ['40001', '40P01', '55P03', '57P01', '57P03'], true)
         || ($driver === 'mysql' && in_array($code, [1205, 1213, 2002, 2006, 2013], true))
         || ($driver === 'sqlite' && in_array($code, [5, 6], true));
+}
+
+/**
+ * The database refused a value as data, not as SQL (1.0.1): bad input syntax for a type ('abc' as an integer, a date
+ * like 2026-02-30), a number out of range, invalid UTF-8. These come from request values a page passed on without
+ * checking, so the answer is 400, not 500 — still logged (warn) with the page line, to be fixed with as_int()/as_date().
+ */
+function ink_bad_input(Throwable $e): bool
+{
+    if (!$e instanceof PDOException) return false;
+    $state = (string) ($e->errorInfo[0] ?? $e->getCode());
+    return in_array($state, ['22P02', '22007', '22008', '22003', '22021'], true);
 }
 
 /** 'file:line' of an exception; when it was thrown inside ink/, the calling page line comes first. */
@@ -234,6 +249,7 @@ function ink_default_headers(): void
     header('Referrer-Policy: strict-origin-when-cross-origin');
     header('X-Frame-Options: SAMEORIGIN');
     header('Cache-Control: private, no-cache');
+    header('X-Request-Id: ' . ink_rid()); // the 'rid' of this request's log lines: log it in nginx to match a 5xx to its cause
 }
 
 // ---- start ---------------------------------------------------------------------------------------
@@ -246,7 +262,6 @@ function ink_default_headers(): void
     if (PHP_SAPI !== 'cli') {
         ini_set('display_errors', '0'); // errors are rendered by ink_fail(), never by PHP
         ob_start();
-        ink_default_headers();
     }
     $s = &ink_state();
     $s['env'] = is_file(INK_ROOT . '/.env.php') ? require INK_ROOT . '/.env.php' : [];
@@ -256,4 +271,5 @@ function ink_default_headers(): void
     $env = env('APP_ENV', config('env', 'prod'));
     define('APP_ENV', in_array($env, ['dev', 'prod', 'test'], true) ? $env : 'prod');
     date_default_timezone_set((string) config('timezone', 'UTC'));
+    if (PHP_SAPI !== 'cli') ink_default_headers(); // after config: ink_rid() reads config('trust_proxy')
 })();

@@ -104,17 +104,23 @@ public/index.php → require ink/ink.php（启动）→ require ink_route()（�
 
 | 请求 | 结果 |
 |---|---|
-| `/about.php` | 301 → `/about`（只去掉**最后一段**末尾的 `.php`） |
 | `/about/`、`//about`、`/./about` | 301 → `/about` |
-| `/index`、`/index.php` | 301 → `/`（只去掉**第一段**的 `index`） |
-| `/index/5` | 301 → `/5` |
-| `/about.php?x=1` | 301 → `/about?x=1`（查询串原样保留） |
+| `/about/?x=1` | 301 → `/about?x=1`（查询串原样保留） |
 | `POST /about/` | 308 → `/about`（308 保留方法和请求体） |
+| `/index.php`、`/about.php`、`/wp-login.php`、`/x.phtml` | **404**（任何一段以 `.php`/`.php5`/`.phtml`/`.phar` 结尾，不分大小写；1.0.1 起） |
+| `/index`、`/index/5` | **404**（第一段是 `index`；1.0.1 起） |
 | `/a/../b`、`/a/%2e%2e/b` | 400 |
 | `/%61bout`、`/abou%74` | 301 → `/about`（不需要编码的字符 `A-Z a-z 0-9 . _ ~ -` 的 `%XX` 会被解码） |
 | `/search/%e4%b8%ad` | 301 → `/search/%E4%B8%AD`（其他 `%XX` 统一成大写） |
 
 所以每个页面只有一个网址。`Location` 永远是本站相对路径，不会出现 `//evil.com` 或 `/\evil.com`。
+
+**为什么 `.php` 是 404**：页面文件在 `pages/`，网址从来不带 `.php`，会请求 `/index.php`、`/wp-login.php` 的只有扫描器。1.0.0 之前这些会被 301 到 `/`、`/about`，等于告诉扫描器"这里跑 PHP"，还要跑一次 PHP；现在和 `/index.asp` 一样直接 404。
+旧站链接要保留时，在 `config.php` 里写白名单（精确匹配规范化后的路径，在 404 判断之前，GET/HEAD 301、其他 308；目标没有查询串时带上原请求的查询串）：
+```php
+'redirects' => ['/search.php' => '/search', '/news.php' => '/news'],
+```
+nginx 也可以先挡一层，请求根本到不了 PHP：`location ~* \.(php\d?|phtml|phar)$ { return 404; }`（`deploy/nginx.conf` 里有）。
 
 ### 4.2 解析（从右到左，最深者胜）
 
@@ -257,6 +263,16 @@ if ($id !== null) allow('GET');      // 带参数的网址只读
 $row = one('SELECT * FROM notes WHERE id = ?', [as_id($raw)]) ?? abort(404);
 ```
 
+**`as_int(mixed $v): ?int`**（1.0.1）
+查询参数里要求是整数的值：`null`、`''` → `null`；规范的整数（`'0'`、`'42'`、`'-7'`）→ int；其他（`'012'`、`'+1'`、`'1.5'`、`'abc'`、`?year[]=1` 传来的数组）→ 404。
+**`as_date(mixed $v): ?string`**（1.0.1）
+`YYYY-MM-DD` 并且是真实存在的日期 → 原字符串；`null`、`''` → `null`；其他（`'2026-02-30'`、`'2026-2-1'`）→ 404。
+请求里的值直接交给数据库，类型不对会变成数据库错误；先用这两个函数挡掉：
+```php
+$year = as_int($_GET['year'] ?? null);          // ?year=abc → 404，而不是数据库报错
+$day = as_date($_GET['day'] ?? null) ?? gmdate('Y-m-d');
+```
+
 ### 6.2 请求
 
 **`is_post(): bool`** — 请求方法是否为 POST。
@@ -310,11 +326,13 @@ rate_limit('login:' . ip_key(), 5, 300);
 
 ### 6.3 响应
 
-**`json(mixed $data, int $code = 200): never`**
+**`json(mixed $data, int $code = 200, int $cache = 0): never`**
 丢弃页面已有输出，不套布局，发送 `Content-Type: application/json; charset=utf-8` 和 `Cache-Control: no-store`，然后结束。中文不转义，非法 UTF-8 替换为 U+FFFD，`dev` 环境下缩进排版。
+`$cache > 0` 且状态码是 200 时改成 `cache_public($cache)`（1.0.1）：对所有访客都一样的公开接口，可以让 CDN/边缘缓存几秒；有 session 或要发 cookie 时照样自动降级（见 `cache_public()`）。
 ```php
 json(['id' => 42], 201);
 json(['errors' => $errors], 422);
+json(['items' => $latest], 200, 10);            // 实时接口：边缘缓存 10 秒
 ```
 
 **`redirect(string $to, int $code = 302): never`**
@@ -342,6 +360,17 @@ if ($post['status'] !== 'published') abort(403, t(['zh' => '文章还没有发�
 ```php
 params();
 cache_public(300);                   // 公开页面：CDN 缓存 5 分钟
+```
+**自动降级是保证**：已登录访客（开过 session）的页面永远不会以 `public` 发出，所以同一个页面可以无条件写 `cache_public()`，登录用户自然拿到 `private`。
+
+**`no_store(): void`**（1.0.1）— `Cache-Control: no-store`：谁都不许存（出站跳转页、一次性链接、个人数据）。
+**`noindex(bool $follow = true): void`**（1.0.1）— `X-Robots-Tag: noindex`；`$follow` 为 `false` 时是 `noindex, nofollow`。
+```php
+[$slug] = params(1);                 // /out/{slug}：出站跳转页
+no_store();
+noindex(false);
+header('Location: ' . $target, true, 302);
+exit;
 ```
 
 **`store_upload(string $field, array $types = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf'], int $maxBytes = 5_000_000): ?string`**
@@ -439,9 +468,20 @@ $id = (int) db()->lastInsertId();
 ```
 
 **`q(string $sql, array $params = []): PDOStatement`** — 预处理并执行，占位符用 `?` 或 `:name`。用于 INSERT/UPDATE/DELETE。
+参数里的 PHP 布尔值：PostgreSQL 收到 `'true'`/`'false'`，其他数据库收到 1/0（1.0.1；以前 `false` 会变成空字符串，PostgreSQL 报 invalid boolean）。
 ```php
 q('UPDATE posts SET title = ? WHERE id = ? AND user_id = ?', [$in['title'], $id, $uid]);
 $n = q('DELETE FROM sessions_log WHERE created_at < ?', [$cutoff])->rowCount();
+q('UPDATE users SET active = ? WHERE id = ?', [false, $id]);
+```
+**PostgreSQL 的 `?` 冲突**：jsonb 运算符 `?`、`?|`、`?&` 会被当成占位符。改写成函数：`jsonb_exists(meta, 'k')`、`jsonb_exists_any(meta, ?::text[])`、`jsonb_exists_all(…)`，或 `meta->>'k' IS NOT NULL`。
+
+**`pg_array(?array $values): ?string`**（1.0.1）— PHP 一维列表 → PostgreSQL 数组字面量，当普通字符串绑定。每个值都加引号，`null` → `NULL`，布尔 → `t`/`f`；嵌套数组 → `LogicException`。
+**`pg_array_parse(?string $literal): ?array`**（1.0.1）— PDO 取出来的一维数组（`'{a,"b c",NULL}'`）→ `['a', 'b c', null]`，元素都是字符串（要数字自己转）；多维或格式不对 → `UnexpectedValueException`。
+```php
+$rows = all('SELECT id, title FROM posts WHERE tags && ?::text[]', [pg_array($tags)]);
+q('UPDATE posts SET tags = ?::text[] WHERE id = ?', [pg_array(['php', '中文']), $id]);
+$tags = pg_array_parse($row['tags']);            // ['php', '中文']
 ```
 
 **`one(string $sql, array $params = []): ?array`** — 第一行（关联数组），没有则 `null`。
@@ -469,6 +509,14 @@ $orderId = tx(function (PDO $db) use ($uid, $cart): int {
     foreach ($cart as $sku => $qty) q('INSERT INTO order_items (order_id, sku, qty) VALUES (?, ?, ?)', [$id, $sku, $qty]);
     return $id;
 });
+```
+
+**`setting(string $name, mixed $default = null): mixed`** · **`settings(bool $reload = false): array`** · **`setting_set(string $name, mixed $value): void`**（1.0.1）
+站点设置（备案号、开关、限额…）存在数据库表 `ink_settings` 里，后台改了立即生效。表由 `bin/ink migrate` 自动建（name 主键、value 是 JSON、updated_at）。值按 JSON 存取，数组、整数、布尔原样取回。每个请求只读一次全表；`setting_set()` 写入（`null` = 删除）后自动重读。表还没建时，所有设置都是默认值（记一次 warn）。
+```php
+$icp = setting('icp', '');                       // 页脚备案号
+if (setting('signup_open', true) === false) abort(403);
+setting_set('daily_limit', 200);                 // 后台保存
 ```
 
 **`validate(array $data, array $rules): array`** → `[$clean, $errors]`，规则见 §7。
@@ -592,7 +640,7 @@ log_error('payment webhook rejected', ['reason' => $why]);
 
 | 名称 | 含义 |
 |---|---|
-| `INK_VERSION` | 内核版本，如 `'1.0.0-beta.1'`（测试版）、`'1.0.0'` |
+| `INK_VERSION` | 内核版本，如 `'1.0.1'` |
 | `INK_ROOT` | 项目根目录的绝对路径（`ink/` 的上一级） |
 | `INK_START` | 请求开始的 `hrtime(true)`（纳秒） |
 | `APP_ENV` | `'dev'` / `'prod'` / `'test'` |
@@ -750,6 +798,7 @@ exit;
 | deprecated | 只记日志 | 只记日志 | 只记日志 |
 | 未捕获异常 / 致命错误 | 500，错误页里显示信息、文件:行号、调用栈（已转义） | 500，不显示细节 | 500，不显示细节 |
 | `InkUnavailable`、暂时性的数据库错误（连接断开、死锁、锁超时、SQLite 文件被锁） | 503（+ `Retry-After: 30`） | 503 | 503 |
+| 数据库拒绝了请求里的**值**：SQLSTATE `22P02`（'abc' 当整数）、`22007`/`22008`（日期不存在）、`22003`（超出范围）、`22021`（非法 UTF-8） | 400，记 `warn` | 400 | 400（1.0.1） |
 | 其他 `PDOException`（SQL 写错、约束冲突、表不存在…） | 500，显示信息 | 500 | 500 |
 
 - `@` 抑制的错误会被尊重（不抛也不记）。
@@ -767,6 +816,8 @@ exit;
 - 日志：`storage/logs/YYYY-MM-DD.log`，每行一个 JSON：`t`（UTC，以 `Z` 结尾）、`lvl`（`info`/`warn`/`error`）、`msg`、`rid`、`req`，以及上下文字段。
   异常记录里有 `ex`（类名）和 `at`（文件:行号；异常从内核函数里抛出时，`at` 先写页面的那一行）。
 - `rid`（请求 id）：`config('trust_proxy')` 为 `true`（源站只接受你的代理/Cloudflare 的连接）时用 `CF-Ray` 头，否则是 8 位随机十六进制（任何人都能伪造 `CF-Ray`）。错误页上会显示它，用它找日志：`grep '"rid":"3f9a0c1e"' storage/logs/*.log`。
+  每个响应都带 `X-Request-Id: <rid>` 头（1.0.1）。nginx 的 `log_format` 里加上 `$sent_http_x_request_id`，访问日志里的 5xx 就能直接对上 PHP 日志里那一行（`deploy/nginx.conf` 里有）。
+- 400 那一行（数据库拒绝了值）说明页面把请求里的值未经检查就交给了数据库：照着日志里的 `at` 找到那一行，用 `as_int()`/`as_date()` 先检查。
 - 看日志：`tail -f storage/logs/$(date -u +%F).log`。
 
 ---
@@ -798,6 +849,10 @@ exit;
 - 迁移文件：`migrations/NNN_描述.sql`（`001_guestbook.sql`、`002_notes.sql` …）。按文件名排序依次执行，每个文件一个事务，已执行的记录在 `ink_migrations` 表里。**已经执行过的文件不要改**，要改就新建一个文件。
 - 执行：`php bin/ink migrate`。生产环境要以 PHP 的运行用户执行：`sudo -u www-data php bin/ink migrate`。
 - MySQL 的 DDL 会自动提交，所以 MySQL 上的迁移不是原子的。一个文件里尽量只放一件事。
+- 编号 `NNN` 是整个站点的**全局顺序**，只用来排序，和表名没有关系（`013_` 就是第 13 个迁移）。
+- 迁移文件里不写 `BEGIN`/`COMMIT`：`migrate` 自己给每个文件包一个事务。迁移里的 `UPDATE` 只是 SQL，不会触发页面代码里的副作用（例如页面里手动维护的 `updated_at`）。
+- 需要超级用户的语句（`CREATE EXTENSION vector`）站点自己的数据库用户执行不了：先由超级用户手工执行一次 `CREATE EXTENSION IF NOT EXISTS vector;`，迁移文件里也写 `IF NOT EXISTS`，这样迁移执行到它时什么都不做。
+- `migrate` 还会自动建内核自己的表 `ink_settings`（`setting()` 用，1.0.1）。
 - **约定**：每个迁移文件第一行注释写明用到这张表的页面（例如 `-- Guestbook entries: used by pages/guestbook.php, pages/search.php and pages/admin.php.`），改表结构时照着它找。
 
 **给已有的表加字段**（不改旧文件，新建一个迁移）：
@@ -841,8 +896,10 @@ exit;
 
 | 级别 | 规则 |
 |---|---|
-| error | 任何 `.php` 文件（以及 `bin/ink`）`php -l` 不通过 |
-| error | `pages/` 里的文件名永远不会被路由：非根目录的 `index.php`、不合法的路由名（大写、空格等）、`x.php.php`。（`_x`、`.x` 是有意设为私有的，不报错） |
+| error | 任何 `.php` 文件（以及 `bin/` 里含 `<?php` 的无扩展名脚本，包括 `bin/ink`）`php -l` 不通过 |
+| warn | 变量名里有 0x80 以上的字节：`"$title（"` 把中文标点吞进了变量名，要写 `"{$title}（"`（1.0.1） |
+| warn | `trim()`/`rtrim()`/`ltrim()` 的字符表里有中文等多字节字符：按字节删会削坏 UTF-8，用 `mb_trim()`（1.0.1） |
+| error | `pages/` 里的文件名永远不会被路由：非根目录的 `index.php`、不合法的路由名（大写、空格等）、`x.php.php`（网址会以 `.php` 结尾，永远 404）。（`_x`、`.x` 是有意设为私有的，不报错） |
 | warn | `pages/` 里有非 `.php` 文件 |
 | error | 页面的第一条语句不是 `params()` |
 | error | `params()` 的字面量参数不满足 `0 ≤ min ≤ max ≤ 12` |
@@ -1231,5 +1288,8 @@ layout('site', ['title' => t(['zh' => '报名管理', 'en' => 'Sign-ups'])]);
 - **给已有的 POST 页面加路径参数**：`params()` 改成 `params(0, 1)` 后，`POST /x/5` 也会执行原来给 `/x` 写的写操作。紧接着加 `if ($id !== null) allow('GET');`（§4.3）；`bin/ink check` 会提醒。
 - **id 有多种写法**：`ctype_digit()` 和 `validate()` 的 `int` 都接受 `'01'`，同一条记录会有多个网址。路径参数里的 id 一律用 `as_id()`（§4.3）。
 - **`.env.php` 覆盖了 `bin/ink serve` 的 `APP_ENV=dev`**：见 §11。
+- **双引号里变量后面紧跟中文标点**：`"$title（"` 里的 `（` 会被 PHP 当成变量名的一部分（变量名允许 0x80 以上的字节），运行时是"未定义变量"。写成 `"{$title}（"`。`bin/ink check` 会警告（1.0.1）。
+- **`trim($s, " 。")` 按字节删**：字符表里的中文会被拆成字节，以"言"之类结尾的字符串会被削成非法 UTF-8，写库时 PostgreSQL 拒绝。用 `mb_trim($s, " 。")`（PHP 8.4+）。`bin/ink check` 会警告（1.0.1）。
+- **中文字数**：`strlen()` 是字节数，`mb_strlen()` 是字符数；按显示宽度算（中文算 2）用 `mb_strwidth()`。
 - **session 锁**：同一用户的请求在 session 开启期间会排队。做慢操作（调用外部 API）之前，如果不再写 session，可以先 `session_write_close()`。
 - **按 `client_ip()` 限流**：IPv6 的访客可以换无数个地址。用 `ip_key()`；登录再按账号限流。

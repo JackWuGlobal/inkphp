@@ -51,7 +51,7 @@ sudo -u www-data php bin/ink migrate
 
 # 6) 冒烟测试
 curl -sI https://example.com/            # 200，有 X-Content-Type-Options: nosniff，没有 X-Powered-By
-curl -sI https://example.com/about.php   # 301 → /about
+curl -sI https://example.com/about.php   # 404（1.0.1 起，.php 网址一律 404）
 curl -sI https://example.com/.env.php    # 404
 ```
 

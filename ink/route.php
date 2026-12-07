@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 /**
  * Canonical form of a raw (still percent-encoded) URL path: %XX of unreserved characters decoded and other %XX
- * upper-cased (RFC 3986 §6.2.2), no empty or '.' segments, no trailing '/', no '.php' on the last segment, no leading
- * 'index' segment. Returns null for a '..' segment (→ 400). Applied until stable, so the redirect is a single hop.
+ * upper-cased (RFC 3986 §6.2.2), no empty or '.' segments, no trailing '/'. Returns null for a '..' segment (→ 400).
+ * '.php' and a leading 'index' are NOT rewritten (since 1.0.1): such URLs are 404, see ink_blocked().
  */
 function ink_canonical(string $path): ?string
 {
@@ -14,19 +14,43 @@ function ink_canonical(string $path): ?string
         $c = rawurldecode($m[0]);
         return preg_match('/^[A-Za-z0-9._~-]$/D', $c) ? $c : strtoupper($m[0]);
     }, $path);
-    do {
-        $before = $path;
-        $segs = [];
-        foreach (explode('/', $path) as $seg) {
-            if ($seg === '..') return null;
-            if ($seg !== '' && $seg !== '.') $segs[] = $seg;
-        }
-        $last = count($segs) - 1;
-        if ($last >= 0 && str_ends_with($segs[$last], '.php')) $segs[$last] = substr($segs[$last], 0, -4);
-        if (($segs[0] ?? null) === 'index') array_shift($segs);
-        $path = '/' . implode('/', $segs);
-    } while ($path !== $before);
-    return $path;
+    $segs = [];
+    foreach (explode('/', $path) as $seg) {
+        if ($seg === '..') return null;
+        if ($seg !== '' && $seg !== '.') $segs[] = $seg;
+    }
+    return '/' . implode('/', $segs);
+}
+
+/**
+ * A canonical path no page URL can have: a segment ending in .php/.php5/.phtml/.phar (any case), or a first segment
+ * 'index'. inkphp pages never have such URLs, so these are answered 404 before any redirect: scanners probing
+ * /index.php, /wp-login.php, /phpinfo.php get the same 404 as /index.asp. Old .php links: config('redirects').
+ */
+function ink_blocked(string $canon): bool
+{
+    $segs = explode('/', ltrim($canon, '/'));
+    if ($segs[0] === 'index') return true;
+    foreach ($segs as $seg) {
+        if (preg_match('/\.(php\d?|phtml|phar)$/iD', $seg)) return true;
+    }
+    return false;
+}
+
+/**
+ * config('redirects'): exact canonical path => local target, answered 301 (GET/HEAD) / 308 before ink_blocked(), e.g.
+ * ['/search.php' => '/search'] for links from an old site. The request's query string is appended when the target
+ * has none. null when the path is not listed; a target that is not a local path is a configuration bug.
+ */
+function ink_redirect_target(string $canon, string $query): ?string
+{
+    $map = config('redirects', []);
+    if (!is_array($map) || !isset($map[$canon]) || !is_string($map[$canon])) return null;
+    $to = $map[$canon];
+    if (!preg_match('~^/(?![/\\\\])~', $to) || preg_match('/[\x00-\x1f\x7f]/', $to)) {
+        throw new LogicException("config('redirects'): '$canon' => '$to' is not a local path");
+    }
+    return ink_location($to, str_contains($to, '?') ? '' : $query);
 }
 
 /** Can this (decoded) segment be part of a page file path? */
@@ -78,10 +102,13 @@ function ink_route(): string
     $path = $q === false ? $uri : substr($uri, 0, $q);
     $canon = ink_canonical($path);
     if ($canon === null) abort(400);
-    if ($canon !== $path) {
-        $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
-        ink_redirect(ink_location($canon, $q === false ? '' : substr($uri, $q)), $method === 'GET' || $method === 'HEAD' ? 301 : 308);
-    }
+    $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+    $code = $method === 'GET' || $method === 'HEAD' ? 301 : 308;
+    $query = $q === false ? '' : substr($uri, $q);
+    $legacy = ink_redirect_target($canon, $query);
+    if ($legacy !== null) ink_redirect($legacy, $code);
+    if (ink_blocked($canon)) abort(404);
+    if ($canon !== $path) ink_redirect(ink_location($canon, $query), $code);
     [$file, $params] = ink_resolve(INK_ROOT . '/pages', $canon) ?? abort(404);
     $s = &ink_state();
     $s['page'] = $file;
@@ -110,6 +137,29 @@ function as_id(?string $v): ?int
     if ($v === null) return null;
     if (!preg_match('/^[1-9][0-9]{0,17}$/D', $v)) abort(404);
     return (int) $v;
+}
+
+/**
+ * $year = as_int($_GET['year'] ?? null): a query value (or param) that must be an integer. null or '' → null;
+ * a canonical integer ('42', '-7', '0'; no '+', leading zeros, spaces or more than 18 digits) → int; anything else
+ * (including an array from ?year[]=1) → 404, so it never reaches the database as a type error.
+ */
+function as_int(mixed $v): ?int
+{
+    if ($v === null || $v === '') return null;
+    if (!is_string($v) || !preg_match('/^(?:0|-?[1-9][0-9]{0,17})$/D', $v)) abort(404);
+    return (int) $v;
+}
+
+/**
+ * $day = as_date($_GET['day'] ?? null): 'YYYY-MM-DD' that is a real calendar date ('2026-02-30' is not) → the same
+ * string; null or '' → null; anything else → 404.
+ */
+function as_date(mixed $v): ?string
+{
+    if ($v === null || $v === '') return null;
+    if (!is_string($v) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/D', $v, $m) || !checkdate((int) $m[2], (int) $m[3], (int) $m[1])) abort(404);
+    return $v;
 }
 
 /**
